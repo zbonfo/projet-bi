@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"log"
 	"math"
@@ -38,9 +37,6 @@ type zipcodeRecord struct {
 }
 
 func main() {
-	solarOnly := flag.Bool("solar-only", true, "inclure uniquement les codes postaux présents dans les tables solaires (défaut: true)")
-	flag.Parse()
-
 	// demande la connection string à l'utilisateur
 	fmt.Print("Connection string: ")
 	scanner := bufio.NewScanner(os.Stdin)
@@ -79,7 +75,7 @@ func main() {
 	}
 	fmt.Printf("Found %d unique postal codes\n", len(postalEntriesByZipCode))
 
-	generateSolarCSV(ctx, db, postalEntriesByZipCode, *solarOnly)
+	generatePostalCodeCSV(postalEntriesByZipCode)
 	generateWindCSV(ctx, db, entries)
 
 	fmt.Println("Successfully generated")
@@ -155,12 +151,11 @@ func zipToProvince(zip string) (province, region string) {
 	}
 }
 
-// génère postal-codes-belgium.csv
-// si solarOnly est true, seuls les codes postaux présents dans les tables solaires sont inclus
-// sinon, tous les codes postaux belges du dataset de référence sont inclus
-func generateSolarCSV(ctx context.Context, db *sql.DB, postalEntriesByZipCode map[string]PostalEntry, solarOnly bool) {
+// génère postal-codes-belgium.csv avec tous les codes postaux belges
+func generatePostalCodeCSV(postalEntriesByZipCode map[string]PostalEntry) {
 	fmt.Println("Generating postal-codes-belgium.csv...")
 
+	// cree le fichier
 	file, err := os.Create("postal-codes-belgium.csv")
 	if err != nil {
 		log.Fatal("Error creating postal CSV: ", err)
@@ -170,76 +165,34 @@ func generateSolarCSV(ctx context.Context, db *sql.DB, postalEntriesByZipCode ma
 	writer := csv.NewWriter(file)
 	defer writer.Flush()
 
+	// colonnes
 	writer.Write([]string{"ZipCode", "City", "Province", "Region", "Country", "Latitude", "Longitude"})
 
-	if solarOnly {
-		// on récupère les codes postaux uniques des deux tables solaires, en nettoyant les préfixes "CP-" et "ZC-"
-		query := `
-			SELECT DISTINCT REPLACE(REPLACE(ZipCode, 'ZC-', ''), 'CP-', '') AS ZipCode
-			FROM (
-				SELECT ZipCode FROM src.SOLARFORECASTING_SolarMeasure_Aggregated WHERE ZipCode IS NOT NULL
-				UNION
-				SELECT ZipCode FROM src.SOLARFORECASTING_SolarForecast_Aggregated WHERE ZipCode IS NOT NULL
-			) t
-		`
-		rows, err := db.QueryContext(ctx, query)
-		if err != nil {
-			log.Fatal("Error querying solar zip codes: ", err.Error())
-		}
-		defer rows.Close()
-
-		found, missing := 0, 0
-		for rows.Next() {
-			var zipCode string
-			if err := rows.Scan(&zipCode); err != nil {
-				log.Println("Error scanning row: ", err)
-				continue
-			}
-			zipCode = strings.TrimSpace(zipCode)
-			if zipCode == "" {
-				continue
-			}
-			if entry, ok := postalEntriesByZipCode[zipCode]; ok {
-				writer.Write([]string{
-					zipCode,
-					entry.PlaceName,
-					entry.Province,
-					entry.Region,
-					"Belgique",
-					strconv.FormatFloat(entry.Lat, 'f', 6, 64),
-					strconv.FormatFloat(entry.Lon, 'f', 6, 64),
-				})
-				found++
-			} else {
-				// code postal present en base mais absent du dataset de reference
-				log.Printf("Warning: postal code %s not found in dataset\n", zipCode)
-				writer.Write([]string{zipCode, "", "", "", "Belgique", "", ""})
-				missing++
-			}
-		}
-		fmt.Printf("Postal CSV done (solar-only): %d found, %d missing\n", found, missing)
-	} else {
-		// tri par code postal pour un output déterministe
-		zipCodes := make([]string, 0, len(postalEntriesByZipCode))
-		for zip := range postalEntriesByZipCode {
-			zipCodes = append(zipCodes, zip)
-		}
-		sort.Strings(zipCodes)
-
-		for _, zip := range zipCodes {
-			entry := postalEntriesByZipCode[zip]
-			writer.Write([]string{
-				zip,
-				entry.PlaceName,
-				entry.Province,
-				entry.Region,
-				"Belgique",
-				strconv.FormatFloat(entry.Lat, 'f', 6, 64),
-				strconv.FormatFloat(entry.Lon, 'f', 6, 64),
-			})
-		}
-		fmt.Printf("Postal CSV done (all Belgium): %d entries written\n", len(zipCodes))
+	// tri par code postal pour un output déterministe
+	zipCodes := make([]string, 0, len(postalEntriesByZipCode))
+	for zip := range postalEntriesByZipCode {
+		zipCodes = append(zipCodes, zip)
 	}
+	sort.Strings(zipCodes)
+
+	// on ajoute 1 pour offshore
+	writer.Write([]string{"0000", "Offshore", "Offshore", "Offshore", "Belgique", "0.0", "0.0"})
+
+	for _, zip := range zipCodes {
+		entry := postalEntriesByZipCode[zip]
+		writer.Write([]string{
+			zip,
+			entry.PlaceName,
+			entry.Province,
+			entry.Region,
+			"Belgique",
+			// formattage des coordonnées (6 decimales)
+			strconv.FormatFloat(entry.Lat, 'f', 6, 64),
+			strconv.FormatFloat(entry.Lon, 'f', 6, 64),
+		})
+	}
+
+	fmt.Printf("Postal CSV done: %d entries written\n", len(zipCodes))
 }
 
 // génère wind-coordinates-mapping.csv en joignant GeoLocation -> EnergyZone -> ActiveEnergyZoneInfo
@@ -299,7 +252,7 @@ func generateWindCSV(ctx context.Context, db *sql.DB, entries []PostalEntry) {
 		}
 
 		if isOff {
-			writer.Write([]string{latStr, lonStr, "N/A", "Offshore", "Offshore", "Offshore", "Belgique"})
+			writer.Write([]string{latStr, lonStr, "0000", "Offshore", "Offshore", "Offshore", "Belgique"})
 			offshore++
 			continue
 		}
